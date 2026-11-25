@@ -21,6 +21,7 @@ use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio::sync::RwLock;
 use tokio::sync::{mpsc, Mutex};
 use tokio::task::JoinHandle;
+use tokio::time::timeout;
 
 static DOWNLOAD_CTRL_STORE: Lazy<RwLock<HashMap<String, Arc<DownloadControl>>>> = Lazy::new(|| {
     // pause/cancel 可能在任务启动前插入控制块；若任务从未启动则无人 Drop，造成泄漏。
@@ -417,6 +418,10 @@ pub async fn upload_file(
     total: u64,
     buf_size: usize,
 ) -> Res<TransferFileRes> {
+    // 空缓冲会被当成读取结束，不能把未传输的文件标记成功。
+    if buf_size == 0 || offset > total {
+        return Res::fail("上传缓冲大小或续传偏移无效");
+    }
     let emit = |loaded: u64, delta: u64| {
         __emit(&stream, &loaded, &delta, &total);
     };
@@ -436,12 +441,11 @@ pub async fn upload_file(
     emit(offset, 0);
     let local_file = Arc::new(Mutex::new(local_file));
     let loaded = Arc::new(AtomicU64::new(offset)); // 已经上传的大小
-    let pending_delta = Arc::new(AtomicU64::new(0)); // 每次通知的增量
-    let last_emit_at = Arc::new(AtomicU64::new(now_millis())); // 上次通知的时间戳
-    match _sftp_write(
+    let append = offset > 0;
+    let transfer = _sftp_write(
         channel,
         &remote_path,
-        &(offset > 0),
+        &append,
         || {
             let request_id = request_id.clone();
             let local_file = local_file.clone();
@@ -464,28 +468,36 @@ pub async fn upload_file(
             }
         },
         {
-            let progress_stream = stream.clone();
             let ctrl = ctrl.clone();
+            let loaded = loaded.clone();
             move |n| {
-                let delta = n as u64;
-                let _loaded = loaded.fetch_add(delta, Ordering::SeqCst) + delta;
-                let size = pending_delta.fetch_add(delta, Ordering::SeqCst) + delta;
-                let now = now_millis();
-                // 进度事件节流，避免前端在高吞吐时被消息风暴阻塞。
-                if now - last_emit_at.load(Ordering::SeqCst) >= 100 || size >= 1024 * 1024 || n == 0
-                {
-                    __emit(&progress_stream, &_loaded, &size, &total);
-                    pending_delta.store(0, Ordering::SeqCst);
-                    last_emit_at.store(now, Ordering::SeqCst);
-                }
+                loaded.fetch_add(n as u64, Ordering::SeqCst);
                 let cancelled = ctrl.cancelled.load(Ordering::SeqCst);
                 let paused = ctrl.paused.load(Ordering::SeqCst);
                 !cancelled && !paused
             }
         },
-    )
-    .await
-    {
+    );
+    // 定时器独立于写入等待，每秒采样累计字节数，慢速大块上传也能更新进度。
+    tokio::pin!(transfer);
+    let period = Duration::from_secs(1);
+    let mut ticker = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut reported = offset;
+    let result = loop {
+        tokio::select! {
+            result = &mut transfer => break result,
+            _ = ticker.tick() => {
+                let current = loaded.load(Ordering::SeqCst);
+                emit(current, current - reported);
+                reported = current;
+            }
+        }
+    };
+    // 成功、暂停、取消或失败时补发最后不足一秒的增量，定时器随命令退出。
+    let current = loaded.load(Ordering::SeqCst);
+    emit(current, current - reported);
+    match result {
         Ok(()) => {
             if ctrl.paused.load(Ordering::SeqCst) {
                 return Res::of(Paused);
@@ -493,9 +505,13 @@ pub async fn upload_file(
             if ctrl.cancelled.load(Ordering::SeqCst) {
                 return Res::of(Cancelled);
             }
+            // 本地文件提前结束时，远端写入成功也不能视为完整上传。
+            if loaded.load(Ordering::SeqCst) != total {
+                return Res::fail("上传字节数与文件大小不一致");
+            }
             Res::of(Success)
         }
-        Err(_) => Res::fail("上传失败"),
+        Err(e) => Res::fail(e),
     }
 }
 
@@ -792,42 +808,56 @@ where
     let (tx, mut rx) = mpsc::channel::<Vec<u8>>(10);
     let write_flag = Arc::new(AtomicBool::new(true));
     let write_flag1 = write_flag.clone();
-    let future: JoinHandle<Result<(), String>> = tokio::spawn(async move {
-        loop {
+    let mut expected_size = if *append {
+        file.metadata()
+            .await
+            .map_err(|e| e.to_string())?
+            .size
+            .ok_or("远端未返回文件大小")?
+    } else {
+        0
+    };
+    let future: JoinHandle<Result<u64, String>> = tokio::spawn(async move {
+        let wait = Duration::from_secs(30);
+        'write: loop {
             let data = rx.recv().await;
             if let Some(bys) = data {
-                match file.write_all(&bys).await {
-                    Ok(_) => {}
-                    Err(_) => {
-                        write_flag1.store(false, Ordering::Relaxed);
-                        let _ = file.shutdown().await;
-                        return Err("写入失败".into());
+                // 以每次写入的进展计算超时，较大的动态缓冲可在慢链路上持续传输。
+                let mut remaining = bys.as_slice();
+                while !remaining.is_empty() {
+                    let n = timeout(wait, file.write(remaining))
+                        .await
+                        .map_err(|_| "等待 SFTP 写入确认超时")?
+                        .map_err(|e| format!("写入远端文件失败: {e}"))?;
+                    if n == 0 {
+                        return Err("远端写入未接收数据".into());
                     }
-                }
-                match file.flush().await {
-                    Ok(_) => {
-                        if !process_call(bys.len()) {
-                            // 返回false表示结束写入 暂停  取消触发
-                            write_flag1.store(false, Ordering::Relaxed);
-                            break;
-                        }
-                    }
-                    Err(_) => {
+                    remaining = &remaining[n..];
+                    // 每次写入都累计字节数，供每秒采样，也能在大块中途响应暂停。
+                    expected_size += n as u64;
+                    if !process_call(n) {
                         write_flag1.store(false, Ordering::Relaxed);
-                        let _ = file.shutdown().await;
-                        return Err("刷新失败".into());
+                        break 'write;
                     }
                 }
             } else {
-                // 读取失败或者结束了  读取失败的错误外层处理了
-                process_call(0); // 写入结束后强制推送0 保证刷新进度
                 break;
             }
         }
-        // 写入结束后必须关闭文件
-        let _ = file.shutdown().await;
-        Ok(())
+        // 结束或暂停时统一刷盘，避免每个读块都等待远端 fsync；关闭错误必须上报。
+        drop(rx);
+        timeout(wait, file.flush())
+            .await
+            .map_err(|_| "等待 SFTP 同步超时")?
+            .map_err(|e| format!("同步远端文件失败: {e}"))?;
+        timeout(wait, file.shutdown())
+            .await
+            .map_err(|_| "等待 SFTP 关闭超时")?
+            .map_err(|e| format!("关闭远端文件失败: {e}"))?;
+        process_call(0);
+        Ok(expected_size)
     });
+    let mut read_result = Ok(());
     loop {
         // 写入失败了 返回future里面控制结束
         if !write_flag.load(Ordering::Relaxed) {
@@ -838,17 +868,28 @@ where
                 if bys.is_none() {
                     break; // 本地读取结束
                 }
-                let _ = tx.send(bys.unwrap()).await;
+                if tx.send(bys.unwrap()).await.is_err() {
+                    break;
+                }
             }
             Err(e) => {
-                // 本地读取失败 直接return 后会自动drop掉tx  future也就会自动停
-                return Err(e);
+                // 读取失败也要等待写端退出，防止重试时旧任务还在写同一个文件。
+                read_result = Err(e);
+                break;
             }
         }
     }
     // drop掉tx  保证future能够拿到None然后future.await保证能结束
     drop(tx);
-    future.await.unwrap_or_else(|_| Err("写入失败".into()))
+    let write_result = future.await.unwrap_or_else(|_| Err("写入失败".into()));
+    read_result?;
+    let expected_size = write_result?;
+    // 关闭成功后核对实际文件长度，截断或缺块时返回失败。
+    let remote_size = sftp.metadata(path).await.map_err(|e| e.to_string())?.size;
+    if remote_size != Some(expected_size) {
+        return Err("远端文件大小与上传字节数不一致".into());
+    }
+    Ok(())
 }
 
 // 确保父目录存在

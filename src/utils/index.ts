@@ -454,15 +454,14 @@ export async function awaiting(condition: () => boolean, maxTime: number = 1000,
 
 /** 计算网速 */
 export function calculateSpeedBps(bpsData: Record<number, number>): number {
-    const now = Date.now();
-    const startTime = now - 5000;
-    const list = Object.entries(bpsData).filter(([time]) => Number(time) >= startTime);
+    // 每个时间桶代表一秒的增量，最近五个桶应覆盖五秒，并计入没有数据的等待秒。
+    const now = Math.floor(Date.now() / 1000) * 1000;
+    const startTime = now - 4000;
+    const list = Object.entries(bpsData).filter(([time]) => Number(time) >= startTime && Number(time) <= now);
     const bps = list.map(([_, bps]) => bps).reduce((acc, b) => acc + b, 0);
-    const minTime = Math.min(...list.map(([time]) => Number(time)));
-    const maxTime = Math.max(...list.map(([time]) => Number(time)));
-    if (maxTime - minTime <= 0) return 0;
     if (bps <= 0) return 0;
-    return (bps / (maxTime - minTime)) * 1000;
+    const minTime = Math.min(...list.map(([time]) => Number(time)));
+    return (bps / (now - minTime + 1000)) * 1000;
 }
 
 declare global {
