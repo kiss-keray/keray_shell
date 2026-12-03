@@ -161,6 +161,17 @@ pnpm set-version 0.2.0
 
 该脚本会更新前端、Tauri 配置和 Cargo 相关版本号。macOS 还可使用 `./build-macos.sh` 生成包含安装说明的 DMG。
 
+### 在 macOS 构建 Windows x64 MSI
+
+```bash
+brew install mingw-w64 msitools
+rustup target add x86_64-pc-windows-gnu
+pnpm install --frozen-lockfile
+./build-exe.sh
+```
+
+安装包输出至 `src-tauri/target/x86_64-pc-windows-gnu/release/bundle/msi/`。MSI 内含应用、Agent 资源和 WebView2 安装引导程序。目标机器缺少 WebView2 时，安装程序会联网获取运行时。
+
 ## 项目结构
 
 ```text

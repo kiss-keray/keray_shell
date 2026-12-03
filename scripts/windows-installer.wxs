@@ -1,0 +1,64 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <!-- 沿用 Tauri 为 keray_shell_rust 生成的 UpgradeCode，以识别已有安装。 -->
+  <?define UpgradeCode="C0889A8B-BDC2-588C-A8F6-CFF7C0AEC7DB"?>
+  <Product Id="*" Name="$(var.AppName)" Manufacturer="Keray" Language="2052"
+           Version="$(var.MsiVersion)" UpgradeCode="$(var.UpgradeCode)">
+    <Package InstallerVersion="500" Languages="2052" Compressed="yes" InstallScope="perMachine" />
+    <Upgrade Id="$(var.UpgradeCode)">
+      <UpgradeVersion Minimum="0.0.0" IncludeMinimum="yes" Property="RELATED_KERAY_SHELL" />
+    </Upgrade>
+    <Media Id="1" Cabinet="app.cab" EmbedCab="yes" />
+    <Icon Id="AppIcon" SourceFile="icon.ico" />
+    <Property Id="ARPPRODUCTICON" Value="AppIcon" />
+
+    <Directory Id="TARGETDIR" Name="SourceDir">
+      <Directory Id="ProgramFiles64Folder">
+        <Directory Id="INSTALLDIR" Name="$(var.AppName)">
+          <Component Id="AppExecutable" Guid="*" Win64="yes">
+            <File Id="AppExe" Source="$(var.AppName).exe" KeyPath="yes" />
+          </Component>
+          <Component Id="WebView2Loader" Guid="*" Win64="yes">
+            <File Id="WebView2LoaderDll" Source="WebView2Loader.dll" KeyPath="yes" />
+          </Component>
+        </Directory>
+      </Directory>
+
+      <Directory Id="ProgramMenuFolder">
+        <Directory Id="AppProgramsFolder" Name="$(var.AppName)">
+          <Component Id="StartMenuShortcut" Guid="*" Win64="yes">
+            <Shortcut Id="AppShortcut" Name="$(var.AppName)" Target="[#AppExe]"
+                      Icon="AppIcon" WorkingDirectory="INSTALLDIR" />
+            <RemoveFolder Id="RemoveAppProgramsFolder" On="uninstall" />
+            <RegistryValue Root="HKLM" Key="Software\Keray\$(var.AppName)" Name="StartMenuShortcut"
+                           Type="integer" Value="1" KeyPath="yes" />
+          </Component>
+        </Directory>
+      </Directory>
+    </Directory>
+
+    <Feature Id="MainFeature" Title="$(var.AppName)" Level="1">
+      <ComponentRef Id="AppExecutable" />
+      <ComponentRef Id="WebView2Loader" />
+      <ComponentRef Id="StartMenuShortcut" />
+      <ComponentGroupRef Id="AgentFiles" />
+    </Feature>
+
+    <!-- 机器级或用户级 WebView2 已可用时跳过安装。 -->
+    <Property Id="WEBVIEW2_MACHINE">
+      <RegistrySearch Id="WebView2Machine" Root="HKLM" Win64="no" Type="raw" Name="pv"
+                      Key="SOFTWARE\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}" />
+    </Property>
+    <Property Id="WEBVIEW2_USER">
+      <RegistrySearch Id="WebView2User" Root="HKCU" Win64="no" Type="raw" Name="pv"
+                      Key="SOFTWARE\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}" />
+    </Property>
+    <!-- build-exe.sh 将这个二进制流绑定到 InstallWebView2 动作。 -->
+    <Binary Id="WebView2Bootstrapper" SourceFile="MicrosoftEdgeWebview2Setup.exe" />
+    <InstallExecuteSequence>
+      <!-- 在安装事务内移除旧版本，失败时可由 Windows Installer 回滚。 -->
+      <RemoveExistingProducts After="InstallInitialize">RELATED_KERAY_SHELL</RemoveExistingProducts>
+      <Custom Action="InstallWebView2" Before="InstallFinalize">NOT REMOVE AND (NOT WEBVIEW2_MACHINE OR WEBVIEW2_MACHINE = "0.0.0.0") AND (NOT WEBVIEW2_USER OR WEBVIEW2_USER = "0.0.0.0")</Custom>
+    </InstallExecuteSequence>
+  </Product>
+</Wix>
