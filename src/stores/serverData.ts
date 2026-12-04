@@ -187,23 +187,24 @@ export const useServerDataStore = defineStore("serverData", () => {
         return AES.decrypt(password, key256, { mode: ECB }).toString(Utf8) || password;
     }
 
-    // 同步数据到rust
-    function syncServerDataToRust() {
+    // 等 Rust 更新完连接配置后，调用方才能发起 SSH 连接。
+    async function syncServerDataToRust(root: ServerGroupModel) {
         const list: ServerRustModel[] = [];
-        treeForEach<ServerGroupModel>(serverRootGroup.value, (item: ServerGroupModel) => {
+        treeForEach<ServerGroupModel>(root, (item: ServerGroupModel) => {
             item.servers.forEach((sv) => {
                 list.push(serverDataToRust(sv));
             });
         });
-        invoke("sync_server_data", { servers: list });
+        await invoke("sync_server_data", { servers: list });
     }
 
     /** 保存服务器数据 */
     async function saveServerData() {
-        // 数据更新之前都要处理树形结构 避免引用混乱
-        syncServerDataToRust();
+        // 其他窗口收到通知后会读磁盘，先落盘并更新 Rust 再通知。
+        const root = serverRootGroup.value;
         treeDataProcess();
-        await localStore.writeData(DEFAULT_SERVER_DATA_FILE, serverRootGroup.value);
+        await localStore.writeData(DEFAULT_SERVER_DATA_FILE, root);
+        await syncServerDataToRust(root);
         emitTo({ kind: "Any" }, SERVER_CHANGED_EVENT, win.label);
         if (serverSyncKey.value) {
             uploadServerData(serverSyncKey.value);
@@ -365,12 +366,18 @@ export const useServerDataStore = defineStore("serverData", () => {
     }
 
     async function reloadServerData() {
-        await localStore.readData<ServerGroupModel>(DEFAULT_SERVER_DATA_FILE).then((data) => {
-            if (!data) return;
-            serverRootGroup.value = data;
-            treeDataProcess();
-            syncServerDataToRust();
-        });
+        // 服务器只保存私钥 ID。启动和跨窗口刷新时，都要读齐两份数据才能生成 SSH 认证配置。
+        const [root, privateKeys] = await Promise.all([
+            localStore.readData<ServerGroupModel>(DEFAULT_SERVER_DATA_FILE),
+            localStore.readData<PrivateKeyModel[]>(DEFAULT_PRIVATE_KEY_DATA_FILE),
+        ]);
+        if (Array.isArray(privateKeys)) {
+            privateKeyData.value = privateKeys;
+        }
+        if (!root) return;
+        await syncServerDataToRust(root);
+        serverRootGroup.value = root;
+        treeDataProcess();
     }
 
     /** 导出服务器数据 */
@@ -549,19 +556,18 @@ export const useServerDataStore = defineStore("serverData", () => {
             throw new Error("同步Key错误");
         }
         const data = JSON.parse(decryptText) as ServerDataSyncModel;
+        // 同步下载时也要先保存私钥，否则重启后读到的服务器只剩私钥 ID。
+        if (Array.isArray(data.privateKeyData)) {
+            await localStore.writeData(DEFAULT_PRIVATE_KEY_DATA_FILE, data.privateKeyData);
+            privateKeyData.value = data.privateKeyData;
+        }
         serverRootGroup.value = data.server;
-        privateKeyData.value = data.privateKeyData;
         await serverDataChange(serverRootGroup.value);
     }
 
     const initTask = reloadServerData();
-    localStore.readData<PrivateKeyModel[]>(DEFAULT_PRIVATE_KEY_DATA_FILE).then((data) => {
+    localStore.readCache<string[]>(RECENTLY_SERVER_DATA_CACHE_KEY).then((data) => {
         if (!data) return;
-        privateKeyData.value = data;
-    });
-    localStore.readCache<string[]>(RECENTLY_SERVER_DATA_CACHE_KEY).then(async (data) => {
-        if (!data) return;
-        await reloadServerData();
         recentlyServerIds.value = data;
     });
     win.listen<string>(SERVER_CHANGED_EVENT, async ({ payload: sourceLabel }) => {
