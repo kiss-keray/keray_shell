@@ -34,6 +34,9 @@ export interface TerminalSnapshot {
     select?: IBufferRange;
     offsety: number;
 }
+type TerminalReader = Channel<string | Uint8Array<ArrayBufferLike>>;
+
+// Agent 按标签页的 sessionId 查找终端，连接中断时保留这条映射。
 const SESSION_MAP = new Map<string, TermServer>();
 export default class TermServer {
     private readonly server: ChannelInstance;
@@ -41,6 +44,8 @@ export default class TermServer {
     private searchAddon: SearchAddon;
     private serializeAddon: SerializeAddon;
     private terminal: Terminal | null = null;
+    private reader?: TerminalReader;
+    private canAutoReconnect = false;
     private pingTask: ReturnType<typeof setTimeout> | undefined;
     private zeroLineNumber: number = 0;
     private currentCwd = "/";
@@ -102,10 +107,19 @@ export default class TermServer {
         return this.server.status === "connected";
     }
 
-    _ping() {
+    private _ping(reader: TerminalReader) {
         this.pingTask = setTimeout(async () => {
-            if (this._active()) await invoke("ping", this._ps());
-            this._ping();
+            if (this.reader !== reader) return;
+            try {
+                await invoke("ping", this._ps());
+            } catch {
+                this.onDisconnect(reader);
+                return;
+            }
+            if (this.reader !== reader) return;
+            // 自动重连后等一次心跳通过，再允许下一次自动重连，避免连续断线时循环重试。
+            this.canAutoReconnect = true;
+            this._ping(reader);
         }, 10000); // 10秒ping一次
     }
 
@@ -149,9 +163,9 @@ export default class TermServer {
         terminal.open(dom);
         terminal.onData(this._onData.bind(this));
         terminal.onKey(({ domEvent }) => {
-            // 如果连接已经端口 自动重连
+            // 连接断开时，按键可以手动重连当前标签页。
             if (this.server.status === "disconnected") {
-                this.connect();
+                void this.connect();
                 return;
             }
             if (this.keyEventFun(domEvent)) {
@@ -197,16 +211,18 @@ export default class TermServer {
         this.bindSearchAddon();
     }
 
-    public async connect(noSnapshot: boolean = true): Promise<void> {
+    public async connect(noSnapshot = true, automatic = false): Promise<void> {
+        // reader 同时标记连接中的请求，避免手动和自动重连并发打开同一通道。
+        if (this.reader || SESSION_MAP.get(this.server.sessionId) !== this) return;
         const readerChannel = new Channel<string | Uint8Array<ArrayBufferLike>>();
+        this.reader = readerChannel;
+        this.canAutoReconnect = !automatic;
         this.server.status = "connecting";
         if (noSnapshot) this.terminal!.write("连接中...\r\n");
         readerChannel.onmessage = (message) => {
+            if (this.reader !== readerChannel) return;
             if (message.length === 1 && message[0] === 0) {
-                this.close();
-                this.terminal!.write("连接断开\r\n");
-                // 连接断开
-                this.server.status = "disconnected";
+                this.onDisconnect(readerChannel);
                 return;
             }
             this.terminal!.write(message);
@@ -221,28 +237,38 @@ export default class TermServer {
             pty: this.pty_config,
         })
             .then(async () => {
-                this._ping();
+                if (this.reader !== readerChannel) return;
+                this._ping(readerChannel);
                 this.server.status = "connected";
-                try {
-                    const home = await resolveRemoteHome(this.server.server.id);
-                    this.homeDir = normalizePosixPath(home);
-                    this.currentCwd = this.homeDir;
-                } catch {
-                    this.homeDir = "/";
-                    this.currentCwd = "/";
-                }
+                const home = await resolveRemoteHome(this.server.server.id).catch(() => "/");
+                if (this.reader !== readerChannel) return;
+                this.homeDir = normalizePosixPath(home);
+                this.currentCwd = this.homeDir;
             })
             .catch(() => {
+                if (this.reader !== readerChannel) return;
+                this.reader = undefined;
                 this.server.status = "disconnected";
                 if (noSnapshot) this.terminal!.write("连接失败\r\n");
             });
     }
 
+    private onDisconnect(reader: TerminalReader) {
+        // 心跳、写入和输出通道可能同时报告断线，只处理当前通道的第一次通知。
+        if (this.reader !== reader) return;
+        const reconnect = this._active() && this.canAutoReconnect;
+        this.reader = undefined;
+        clearTimeout(this.pingTask);
+        this.server.status = "disconnected";
+        this.terminal!.write("连接断开\r\n");
+        if (reconnect) void this.connect(true, true);
+    }
+
     close() {
-        try {
-            clearTimeout(this.pingTask);
-            SESSION_MAP.delete(this.server.sessionId);
-        } catch {}
+        // 关闭或移走标签页才清理登记，已排队的旧通道消息会被忽略。
+        this.reader = undefined;
+        clearTimeout(this.pingTask);
+        if (SESSION_MAP.get(this.server.sessionId) === this) SESSION_MAP.delete(this.server.sessionId);
     }
 
     resetSearch() {
@@ -286,8 +312,15 @@ export default class TermServer {
     }
 
     async write(cmd: string) {
-        invoke("write_cmd", { ...this._ps(), cmd });
+        this.sendInput(cmd);
         this.foucus();
+    }
+
+    private sendInput(cmd: string) {
+        const reader = this.reader;
+        if (!reader || !this._active()) return;
+        // 写入失败只尝试恢复连接，保留原命令未知的执行状态。
+        void invoke("write_cmd", { ...this._ps(), cmd }).catch(() => this.onDisconnect(reader));
     }
 
     changeFontSize(add: number): number | null {
@@ -360,12 +393,9 @@ export default class TermServer {
         if (data === "\u0003" && this.selectedText) {
             return;
         }
+        if (!this._active()) return;
         this.onDataCallback?.(data);
-        try {
-            invoke("write_cmd", { ...this._ps(), cmd: data });
-        } catch (e) {
-            this.connect();
-        }
+        this.sendInput(data);
     }
 
     private _setCwd(path: string) {

@@ -290,7 +290,7 @@ const menuLineNumber = (e: MouseEvent) => {
 
 onMounted(async () => {
     termServer = new TermServer({ server: props.server });
-    closeFuns.push(termServer.close);
+    closeFuns.push(() => termServer.close());
     props.server.snapshotFn.termData = () => {
         return {
             termData: termServer.snapshot(),
@@ -307,6 +307,8 @@ onMounted(async () => {
         termServer.initTerminal(divRef.value!);
     }
     await termServer.connect(noSnapshot);
+    // 连接期间也可能关闭标签页，此时终端的清理已由卸载执行。
+    if (!divRef.value) return;
     if (noSnapshot) {
         props.server.server.lastConnectAt = Date.now();
         serverDataStore.serverDataChange(props.server.server);

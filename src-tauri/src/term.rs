@@ -2,6 +2,7 @@ use crate::channel::server_get_channel;
 use crate::dto::res::Res;
 use crate::utils::now;
 use getset::{Getters, Setters};
+use key_lock::KeyLock;
 use log::{debug, info};
 use once_cell::sync::Lazy;
 use russh::ChannelMsg;
@@ -20,8 +21,9 @@ struct SessionStore {
     reader: tauri::ipc::Channel<Vec<u8>>,
 }
 impl SessionStore {
-    async fn close(&self) {
-        let _ = self.sender.send((2, Null)).await;
+    fn close_if_expired(&self) {
+        // 定时扫描持有读锁，队列满时留到下一轮检查，避免阻塞会话清理。
+        let _ = self.sender.try_send((2, Null));
     }
 }
 
@@ -37,6 +39,7 @@ pub struct PtyParam {
 
 static SESSION_STORE: Lazy<RwLock<HashMap<String /*sid*/, SessionStore>>> =
     Lazy::new(|| RwLock::new(HashMap::new()));
+static SESSION_LOCKS: Lazy<KeyLock<String>> = Lazy::new(KeyLock::new);
 
 static TIME_HANDLER: Lazy<String> = Lazy::new(|| {
     tokio::spawn(async {
@@ -50,7 +53,7 @@ static TIME_HANDLER: Lazy<String> = Lazy::new(|| {
             for (id, session_store) in SESSION_STORE.read().await.iter() {
                 if is_expire(session_store.time, timestamp, secs) {
                     // 只需要通知关闭 SESSION_STORE 由open_ssh结束后自动remove
-                    session_store.close().await;
+                    session_store.close_if_expired();
                     info!("session已关闭:{}", id);
                 }
             }
@@ -62,11 +65,9 @@ static TIME_HANDLER: Lazy<String> = Lazy::new(|| {
 // 关闭终端
 #[tauri::command]
 pub async fn close_term(sid: String) -> Res<()> {
-    let map = SESSION_STORE.read().await;
-    let session = map.get(&sid);
-    if let Some(session) = session {
-        session.close().await;
-    }
+    // 关闭标签页也可能发生在建连期间，等该 sid 登记后再通知关闭。
+    let _guard = SESSION_LOCKS.lock(sid.clone()).await;
+    let _ = write_ssh(sid, 2, Value::Bool(true)).await;
     Res::ok()
 }
 
@@ -76,13 +77,15 @@ pub async fn ping(sid: String) -> Res<()> {
 }
 
 async fn write_ssh(sid: String, tp: u32, val: Value) -> Res<()> {
-    let map = SESSION_STORE.read().await;
-    let session = map.get(&sid);
-    if session.is_none() {
+    let sender = SESSION_STORE
+        .read()
+        .await
+        .get(&sid)
+        .map(|session| session.sender.clone());
+    let Some(sender) = sender else {
         return Res::fail("连接已断开");
-    }
-    let session = session.unwrap();
-    match session.sender.send((tp, val)).await {
+    };
+    match sender.send((tp, val)).await {
         Ok(_) => Res::ok(),
         Err(_) => Res::fail_code(0, "send error"),
     }
@@ -108,6 +111,8 @@ pub async fn open_ssh(
     pty: PtyParam,
 ) -> Res<()> {
     info!("初始化:{:?}", TIME_HANDLER.to_string());
+    // 跨窗口接管和重连可能同时打开同一个 sid，串行登记以免覆盖现有会话。
+    let _guard = SESSION_LOCKS.lock(sid.clone()).await;
     {
         // 如果sid已经存在 直接修改reader
         let mut map = SESSION_STORE.write().await;
@@ -163,6 +168,7 @@ pub async fn open_ssh(
                 )
                 .await;
             let _ = channel.request_shell(true).await;
+            let mut closed_by_user = false;
             loop {
                 tokio::select! {
                     cmd = rx.recv() => {
@@ -177,7 +183,7 @@ pub async fn open_ssh(
                                         }
                                         Err(e) => {
                                             debug!("发送失败 {:?}", e);
-                                            send_web(vec![0]).await;
+                                            break;
                                         }
                                     }
                                 }
@@ -201,7 +207,8 @@ pub async fn open_ssh(
                                 // 退出
                                 2 => {
                                     debug!("shell结束");
-                                    let _ = channel.close().await;
+                                    // close_term 带主动关闭标记，超时清理由前端尝试重连。
+                                    closed_by_user = val.as_bool().unwrap_or(false);
                                     break;
                                 }
                                 // ping
@@ -237,12 +244,13 @@ pub async fn open_ssh(
                 }
             }
             info!("连接关闭");
-            send_web(vec![0]).await;
-            // 立即移除
-            {
-                let mut map = SESSION_STORE.write().await;
-                map.remove(&sid);
+            // 先移除旧会话再发断线通知，前端用原 sid 重连时才会创建新通道。
+            let session = SESSION_STORE.write().await.remove(&sid);
+            rx.close();
+            if let Some(session) = session.filter(|_| !closed_by_user) {
+                let _ = session.reader.send(vec![0]);
             }
+            let _ = channel.close().await;
         });
     }
     Res::ok()
