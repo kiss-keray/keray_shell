@@ -146,12 +146,12 @@ export class LangGraphAgent {
         return this.modelManager.getSelectedModelId();
     }
 
-    /** 切换默认模型并保存到 model.json，下次启动继续使用。 */
+    /** 切换本会话使用的模型，同时为下次新建会话保存默认选择。 */
     async selectModel(modelId: string, persist = true): Promise<boolean> {
         return await this.modelManager.selectModel(modelId, persist);
     }
 
-    /** 保存当前模型的推理深度；llmCall 会把它写进模型参数和系统提示。 */
+    /** 更新本会话及新会话默认的推理深度，应用到模型参数和系统提示。 */
     async setReasoningEffort(value: AgentReasoningEffort, persist = true): Promise<ModelConfig> {
         return await this.modelManager.setReasoningEffort(value, persist);
     }

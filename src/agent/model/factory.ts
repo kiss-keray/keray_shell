@@ -22,12 +22,25 @@ export function createChatModel(config: ModelConfig): ChatOpenAI {
         maxTokens: config.maxTokens,
         // 打开后 POST 带 stream:true。不要对这个实例调 invoke()，见 collectChatModelResponse。
         streaming: true,
-        // reasoning 由 LangChain 仅对其识别的推理模型透传；兼容网关仍会收到节点层的运行提示。
         reasoning: { effort: config.reasoningEffort },
+        modelKwargs: compatibleReasoningParams(config),
         timeout: config.timeout,
         maxRetries: config.maxRetries,
         configuration: config.baseURL ? { baseURL: config.baseURL } : undefined,
     });
+}
+
+/** LangChain 仅为识别到的 OpenAI 推理模型发送 reasoning，兼容接口的参数通过请求体透传。 */
+function compatibleReasoningParams(config: ModelConfig): Record<string, unknown> | undefined {
+    const model = config.model.toLowerCase();
+    const deepSeek = /^deepseek-(?:v4(?:[.:-]|$)|flash$|pro$)/.test(model);
+    const qwenEffort = /^qwen(?:4|3\.8|3\.6-flash)(?:[.:-]|$)/.test(model);
+    const ollama = /^https?:\/\/(?:ollama\.com|[^/]+:11434)(?:\/|$)/i.test(config.baseURL);
+    if (deepSeek || qwenEffort || ollama) return { reasoning_effort: config.reasoningEffort };
+
+    // 较早的通义混合思考模型用开关控制思考，选回任意强度时都要显式打开。
+    const qwenToggle = /^qwen3(?:\.[5-7]|-(?:max|vl|omni|\d+))(?:[.:-]|$)/.test(model);
+    if (qwenToggle) return { enable_thinking: config.reasoningEffort !== "none" };
 }
 
 /**

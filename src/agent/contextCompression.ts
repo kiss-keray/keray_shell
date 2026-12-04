@@ -202,12 +202,12 @@ export async function compressConversationContext(input: CompressConversationCon
     input.tracker.start(input.mode);
     try {
         const config = input.modelManager.getConfig();
-        // 压缩调用与主 Agent 隔离：不绑定工具、限制输出、降低随机性和推理深度。
+        // 压缩调用只做摘要，通常使用低强度；主会话关闭思考时，摘要也沿用关闭状态。
         const summaryModel = createChatModel({
             ...config,
             temperature: 0,
             maxTokens: Math.min(config.maxTokens ?? SUMMARY_MAX_OUTPUT_TOKENS, SUMMARY_MAX_OUTPUT_TOKENS),
-            reasoningEffort: "low",
+            reasoningEffort: config.reasoningEffort === "none" ? "none" : "low",
         });
         let summary = memory.summary;
         let modelCalls = 0;

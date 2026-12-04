@@ -42,6 +42,7 @@ export function useAgent(
     /** 手动压缩独立于回复流；组件卸载时也要中止，避免后台继续消耗 token。 */
     let compressionAbort: AbortController | undefined;
     let offCompressionState: (() => void) | undefined;
+    let offModelReload: (() => void) | undefined;
 
     /** 异步创建 Agent；若组件已卸载，立即释放迟到的实例，避免残留文件监听。 */
     async function initialize() {
@@ -74,6 +75,9 @@ export function useAgent(
         await instance.restoreThreadIfEmpty(threadId, priorMessages, contextMemory.value);
         contextMemory.value = await instance.getThreadContextMemory(threadId);
         await syncContextUsage();
+        if (disposed) return;
+        // 模型和推理强度会改变上下文预算及系统提示，切换后立即重新估算。
+        offModelReload = instance.onModelReload(() => void syncContextUsage());
         initialized.value = true;
     }
 
@@ -194,7 +198,8 @@ export function useAgent(
     }
 
     async function syncContextUsage() {
-        const currentAgent = agent.value!;
+        const currentAgent = agent.value;
+        if (!currentAgent) return;
         const conversationText = await currentAgent.getThreadConversationText(threadId);
         const config = currentAgent.getModelConfig();
         const runtimeContext = getAgentRuntimeContext();
@@ -221,6 +226,7 @@ export function useAgent(
         streamAbort?.abort();
         compressionAbort?.abort();
         offCompressionState?.();
+        offModelReload?.();
         agent.value?.dispose();
         agent.value = undefined;
     });

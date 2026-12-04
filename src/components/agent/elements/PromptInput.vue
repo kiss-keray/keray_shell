@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { open } from "@tauri-apps/plugin-dialog";
 import { copyToConversationTemp, discardConversationTempAttachment, writeBytesToConversationTemp } from "@/agent/conversation/attachments";
-import { formatContextTokens, MAX_CONTEXT_WINDOW_TOKENS, MIN_CONTEXT_WINDOW_TOKENS } from "@/agent/config/schema";
+import { DEFAULT_MODEL_CONFIG, formatContextTokens, MAX_CONTEXT_WINDOW_TOKENS, MIN_CONTEXT_WINDOW_TOKENS } from "@/agent/config/schema";
 import { estimateInputTokens, estimatePromptOptionTokens } from "@/agent/input";
 import {
     ACCESS_MODE_OPTIONS,
@@ -39,6 +39,7 @@ type PopoverName = "add" | "config" | "usage" | "access";
 type ConfigSection = "model" | "reasoning" | "context-size";
 
 const reasoningOptions: { value: AgentReasoningEffort; label: string; description: string }[] = [
+    { value: "none", label: "关闭思考", description: "让支持的模型直接回复" },
     { value: "low", label: "低", description: "响应更快，适合直接任务" },
     { value: "medium", label: "中", description: "兼顾速度与可靠性" },
     { value: "high", label: "高", description: "充分分析复杂问题" },
@@ -82,7 +83,8 @@ const attachments = ref<AgentAttachment[]>([]); // 附件列表
 const selectedSkillNames = ref<string[]>([]); // 选中的技能名称列表
 const pendingOptionTokens = ref(0); // 尚未提交的技能指令和附件估算
 const contextSliderValue = ref(MIN_CONTEXT_WINDOW_TOKENS); // 设置的上下文大小
-const selectedModelId = ref(props.agent?.getSelectedModelId() ?? "");
+const selectedModelId = ref("");
+const selectedReasoningEffort = ref<AgentReasoningEffort>(DEFAULT_MODEL_CONFIG.reasoningEffort);
 const isComposing = ref(false); // 是否正在输入
 
 const models = ref<AgentModelOption[]>([]); // 模型列表
@@ -91,7 +93,6 @@ const skills = ref<AgentSkillOption[]>([]); // 技能列表
 /** 访问限制与执行通道是全局状态，输入区直接读写，不跟当前会话走。 */
 const runtimeContext = getAgentRuntimeContext();
 const currentAccessOption = computed(() => accessModeOption(runtimeContext.accessMode));
-const selectedReasoningEffort = computed(() => props.agent?.getModelConfig().reasoningEffort ?? "high");
 const selectedContextWindowTokens = computed(() => contextSliderValue.value);
 
 const selectedModel = computed(() => models.value.find((item) => item.id === selectedModelId.value));
@@ -128,13 +129,18 @@ const compressionButton = computed(() => {
 watch(
     () => props.agent,
     (agent, _previousAgent, onCleanup) => {
-        if (agent) {
+        // 模型管理器是普通对象，订阅配置变化后再把实际选项同步到 Vue。
+        function syncModelConfig() {
             loadModelAndSkill();
-            selectedModelId.value = agent.getSelectedModelId();
-            contextSliderValue.value = agent.getModelConfig().contextWindowTokens ?? selectedModelMaxContextTokens;
-            // Skills 管理窗口写入文件后 PromptManager 会热重载，这里同步刷新选择列表。
-            onCleanup(agent.promptManager.onReload(loadModelAndSkill));
+            const config = agent?.getModelConfig();
+            selectedModelId.value = agent?.getSelectedModelId() ?? "";
+            selectedReasoningEffort.value = config?.reasoningEffort ?? DEFAULT_MODEL_CONFIG.reasoningEffort;
+            contextSliderValue.value = config?.contextWindowTokens ?? MIN_CONTEXT_WINDOW_TOKENS;
         }
+        syncModelConfig();
+        if (!agent) return;
+        onCleanup(agent.onModelReload(syncModelConfig));
+        onCleanup(agent.promptManager.onReload(loadModelAndSkill));
     },
     { immediate: true },
 );
@@ -242,6 +248,8 @@ function resizeTextarea() {
 function togglePopover(name: PopoverName) {
     activeConfigSection.value = null;
     activePopover.value = activePopover.value === name ? undefined : name;
+    // 设置页可能只改动其它模型，此时当前模型的配置不会触发更新事件。
+    if (activePopover.value === "config") loadModelAndSkill();
 }
 
 /** 统一配置弹窗保持打开，只切换二级选项，避免输入框里堆叠多个配置入口。 */
@@ -369,15 +377,20 @@ function toggleSkill(name: string) {
     activePopover.value = undefined;
 }
 
+/** 模型和思考度在有历史消息的会话中同样可以保存为新会话默认值。 */
 function selectModel(modelId: string) {
-    selectedModelId.value = modelId;
-    props.agent?.selectModel(modelId, props.emptyMessage);
     activePopover.value = undefined;
+    void props.agent?.selectModel(modelId).catch(showModelConfigError);
 }
 
 function selectReasoning(value: AgentReasoningEffort) {
-    props.agent?.setReasoningEffort(value, props.emptyMessage);
     activePopover.value = undefined;
+    void props.agent?.setReasoningEffort(value).catch(showModelConfigError);
+}
+
+function showModelConfigError(error: unknown) {
+    console.error("Agent 模型设置更新失败", error);
+    showToast("更新 Agent 模型设置失败", "error");
 }
 
 function updateContextSlider(event: Event) {
@@ -386,7 +399,7 @@ function updateContextSlider(event: Event) {
 
 function commitContextSlider() {
     // 新对话时才保存模型配置
-    props.agent?.setContextWindowTokens(contextSliderValue.value, props.emptyMessage);
+    void props.agent?.setContextWindowTokens(contextSliderValue.value, props.emptyMessage).catch(showModelConfigError);
 }
 
 function removeAttachment(path: string) {
@@ -597,6 +610,7 @@ onBeforeUnmount(() => {
                                 class="ai-config-row"
                                 :class="{ active: activeConfigSection === 'model' }"
                                 @mouseover="showConfigSection('model')"
+                                @click="showConfigSection('model')"
                             >
                                 <strong>模型</strong><span>{{ selectedModel?.model ?? "选择模型" }}</span
                                 ><Icon icon="mdi:chevron-right" />
@@ -606,6 +620,7 @@ onBeforeUnmount(() => {
                                 class="ai-config-row"
                                 :class="{ active: activeConfigSection === 'reasoning' }"
                                 @mouseover="showConfigSection('reasoning')"
+                                @click="showConfigSection('reasoning')"
                             >
                                 <strong>推理强度</strong><span>{{ reasoningLabel }}</span
                                 ><Icon icon="mdi:chevron-right" />
@@ -615,6 +630,7 @@ onBeforeUnmount(() => {
                                 class="ai-config-row"
                                 :class="{ active: activeConfigSection === 'context-size' }"
                                 @mouseover="showConfigSection('context-size')"
+                                @click="showConfigSection('context-size')"
                             >
                                 <strong>上下文大小</strong><span>{{ formatTokens(contextSliderValue) }}</span
                                 ><Icon icon="mdi:chevron-right" />
@@ -644,6 +660,7 @@ onBeforeUnmount(() => {
                                     :key="item.value"
                                     type="button"
                                     class="ai-menu-item"
+                                    :aria-pressed="item.value === selectedReasoningEffort"
                                     @click="selectReasoning(item.value)"
                                 >
                                     <span

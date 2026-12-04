@@ -118,8 +118,8 @@ const modelConfigShape = {
     temperature: z.number().min(0).max(2).default(0.2),
     /** 模型最大输出 token 数；可选，缺省时使用模型自身限制。 */
     maxTokens: z.number().int().positive().optional(),
-    /** 输入区的推理深度会作为模型调用参数和运行提示共同生效。 */
-    reasoningEffort: z.enum(["low", "medium", "high"]).default("high"),
+    /** none 请求关闭思考，旧配置省略此项时仍使用高强度。 */
+    reasoningEffort: z.enum(["none", "low", "medium", "high"]).default("high"),
     /** 当前会话送入模型的上下文预算；最小值与输入区滑动条保持一致。 */
     contextWindowTokens: z.number().int().min(MIN_CONTEXT_WINDOW_TOKENS).max(MAX_CONTEXT_WINDOW_TOKENS).default(CONTEXT_128K_TOKENS),
     /** 模型自身支持的最大上下文，输入区以此作为滑动条上限。 */

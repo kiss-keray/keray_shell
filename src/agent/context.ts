@@ -85,6 +85,7 @@ export function estimateTokens(text: string): number {
 /** 统一生成对模型可见的推理深度提示，兼容不识别 reasoningEffort 参数的第三方网关。 */
 export function reasoningInstruction(effort: AgentReasoningEffort): string {
     const descriptions = {
+        none: "优先直接给出结果，只做完成任务所需的判断。",
         low: "优先快速直接地回答，只分析完成任务必需的关键步骤。",
         medium: "在速度与可靠性之间保持平衡，检查关键假设后再回答。",
         high: "充分拆解复杂问题，验证关键假设和结果后再回答。",
