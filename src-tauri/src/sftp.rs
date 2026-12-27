@@ -21,7 +21,8 @@ use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio::sync::RwLock;
 use tokio::sync::{mpsc, Mutex};
 use tokio::task::JoinHandle;
-use tokio::time::timeout;
+mod write;
+use write::{write_stream, WriteMode};
 
 static DOWNLOAD_CTRL_STORE: Lazy<RwLock<HashMap<String, Arc<DownloadControl>>>> = Lazy::new(|| {
     // pause/cancel 可能在任务启动前插入控制块；若任务从未启动则无人 Drop，造成泄漏。
@@ -382,8 +383,7 @@ async fn __upload_file(
     ),
     String,
 > {
-    // 前端已经创建了目录
-    // 创建文件并打开文件
+    // 远端目录由写入会话创建，本地文件只读打开。
     let mut local_file = match File::open(local_path).await {
         Err(_) => {
             return Err("打开本地文件失败".into());
@@ -417,6 +417,7 @@ pub async fn upload_file(
     offset: u64,
     total: u64,
     buf_size: usize,
+    upload_id: Option<String>,
 ) -> Res<TransferFileRes> {
     // 空缓冲会被当成读取结束，不能把未传输的文件标记成功。
     if buf_size == 0 || offset > total {
@@ -440,14 +441,22 @@ pub async fn upload_file(
     }
     emit(offset, 0);
     let local_file = Arc::new(Mutex::new(local_file));
-    let loaded = Arc::new(AtomicU64::new(offset)); // 已经上传的大小
-    let append = offset > 0;
+    let loaded = Arc::new(AtomicU64::new(offset));
+
+    // 新版队列用稳定的任务标识续写临时文件，兼容旧调用方的显式续传。
+    let mode = match upload_id {
+        Some(id) => match uuid::Uuid::parse_str(&id) {
+            Ok(id) => WriteMode::Replace { id, offset, total },
+            Err(_) => return Res::fail("上传任务标识无效"),
+        },
+        None if offset > 0 => WriteMode::Append(Some(offset)),
+        None => WriteMode::replace(total),
+    };
     let transfer = _sftp_write(
         channel,
         &remote_path,
-        &append,
+        mode,
         || {
-            let request_id = request_id.clone();
             let local_file = local_file.clone();
             async move {
                 let mut local_file = local_file.lock().await;
@@ -474,7 +483,13 @@ pub async fn upload_file(
                 loaded.fetch_add(n as u64, Ordering::SeqCst);
                 let cancelled = ctrl.cancelled.load(Ordering::SeqCst);
                 let paused = ctrl.paused.load(Ordering::SeqCst);
-                !cancelled && !paused
+                if cancelled {
+                    Cancelled
+                } else if paused {
+                    Paused
+                } else {
+                    Success
+                }
             }
         },
     );
@@ -498,19 +513,8 @@ pub async fn upload_file(
     let current = loaded.load(Ordering::SeqCst);
     emit(current, current - reported);
     match result {
-        Ok(()) => {
-            if ctrl.paused.load(Ordering::SeqCst) {
-                return Res::of(Paused);
-            }
-            if ctrl.cancelled.load(Ordering::SeqCst) {
-                return Res::of(Cancelled);
-            }
-            // 本地文件提前结束时，远端写入成功也不能视为完整上传。
-            if loaded.load(Ordering::SeqCst) != total {
-                return Res::fail("上传字节数与文件大小不一致");
-            }
-            Res::of(Success)
-        }
+        Ok(Success) if current != total => Res::fail("上传字节数与文件大小不一致"),
+        Ok(state) => Res::of(state),
         Err(e) => Res::fail(e),
     }
 }
@@ -565,13 +569,20 @@ pub async fn sftp_upload_local_file(
     let total;
     {
         let file = file.lock().await;
-        total = file.metadata().await.unwrap().len();
+        total = match file.metadata().await {
+            Ok(meta) => meta.len(),
+            Err(e) => return Res::fail(e.to_string()),
+        };
     }
     let loaded = Arc::new(AtomicU64::new(0));
     let result = _sftp_write(
         channel,
         &remote_path,
-        &append.unwrap_or(false),
+        if append.unwrap_or(false) {
+            WriteMode::Append(None)
+        } else {
+            WriteMode::replace(total)
+        },
         || {
             let file = file.clone();
             let total = total.clone();
@@ -597,12 +608,12 @@ pub async fn sftp_upload_local_file(
                 }
             }
         },
-        |_| true,
+        |_| Success,
     )
     .await;
     match result {
         Ok(_) => Res::ok(),
-        Err(_) => Res::fail("写入失败"),
+        Err(e) => Res::fail(e),
     }
 }
 
@@ -668,7 +679,7 @@ pub async fn one_write_string(
     match _sftp_write(
         channel,
         &path,
-        &false,
+        WriteMode::replace(content.len() as u64),
         || {
             let ok = ok.clone();
             let content = content.clone();
@@ -680,16 +691,15 @@ pub async fn one_write_string(
                 Ok(Some(content.into_bytes()))
             }
         },
-        |_| true,
+        |_| Success,
     )
     .await
     {
         Ok(_) => {
             return Res::ok();
         }
-        Err(_) => {}
+        Err(e) => Res::fail(e),
     }
-    Res::fail("上传失败")
 }
 
 // 流式读取文件
@@ -764,151 +774,27 @@ where
     future.await.unwrap_or_else(|_| Err("读取失败".into()))
 }
 
-// 流式写入文件
+// 写入统一经由同一个 SFTP 会话完成，禁止先删除原文件。
 async fn _sftp_write<F, Fut, Q>(
     channel: Channel<Msg>,
-    path: &String,
-    append: &bool,
+    path: &str,
+    mode: WriteMode,
     call: F,
     process_call: Q,
-) -> Result<(), String>
+) -> Result<TransferFileRes, String>
 where
-    Q: Fn(usize) -> bool + Send + 'static, // 返回true继续 返回false结束
+    Q: Fn(usize) -> TransferFileRes,
     F: Fn() -> Fut,
     Fut: Future<Output = Result<Option<Vec<u8>>, String>>,
 {
-    channel.request_subsystem(true, "sftp").await.unwrap();
-    let sftp = SftpSession::new(channel.into_stream()).await.map_err(|e| {
-        info!("SftpSession创建失败 {:?}", e);
-        "通道创建失败".to_string()
-    })?;
-    if path == "/" {
-        return Err("路径错误".into());
-    }
-    match ensure_parent_dirs(&sftp, &path).await {
-        Ok(_) => {}
-        Err(_) => return Err("路径错误".into()),
-    };
-    if !*append {
-        // 忽略删除不存在的错误
-        let _ = sftp.remove_file(path.clone()).await.map_err(|_| {});
-    }
-
-    let mut file = match sftp
-        .open_with_flags(
-            path,
-            OpenFlags::WRITE | OpenFlags::APPEND | OpenFlags::CREATE,
-        )
+    channel
+        .request_subsystem(true, "sftp")
         .await
-    {
-        Ok(f) => f,
-        Err(_) => return Err("路径错误".into()),
-    };
-    // 读写分成两个异步
-    let (tx, mut rx) = mpsc::channel::<Vec<u8>>(10);
-    let write_flag = Arc::new(AtomicBool::new(true));
-    let write_flag1 = write_flag.clone();
-    let mut expected_size = if *append {
-        file.metadata()
-            .await
-            .map_err(|e| e.to_string())?
-            .size
-            .ok_or("远端未返回文件大小")?
-    } else {
-        0
-    };
-    let future: JoinHandle<Result<u64, String>> = tokio::spawn(async move {
-        let wait = Duration::from_secs(30);
-        'write: loop {
-            let data = rx.recv().await;
-            if let Some(bys) = data {
-                // 以每次写入的进展计算超时，较大的动态缓冲可在慢链路上持续传输。
-                let mut remaining = bys.as_slice();
-                while !remaining.is_empty() {
-                    let n = timeout(wait, file.write(remaining))
-                        .await
-                        .map_err(|_| "等待 SFTP 写入确认超时")?
-                        .map_err(|e| format!("写入远端文件失败: {e}"))?;
-                    if n == 0 {
-                        return Err("远端写入未接收数据".into());
-                    }
-                    remaining = &remaining[n..];
-                    // 每次写入都累计字节数，供每秒采样，也能在大块中途响应暂停。
-                    expected_size += n as u64;
-                    if !process_call(n) {
-                        write_flag1.store(false, Ordering::Relaxed);
-                        break 'write;
-                    }
-                }
-            } else {
-                break;
-            }
-        }
-        // 结束或暂停时统一刷盘，避免每个读块都等待远端 fsync；关闭错误必须上报。
-        drop(rx);
-        timeout(wait, file.flush())
-            .await
-            .map_err(|_| "等待 SFTP 同步超时")?
-            .map_err(|e| format!("同步远端文件失败: {e}"))?;
-        timeout(wait, file.shutdown())
-            .await
-            .map_err(|_| "等待 SFTP 关闭超时")?
-            .map_err(|e| format!("关闭远端文件失败: {e}"))?;
-        process_call(0);
-        Ok(expected_size)
-    });
-    let mut read_result = Ok(());
-    loop {
-        // 写入失败了 返回future里面控制结束
-        if !write_flag.load(Ordering::Relaxed) {
-            break;
-        }
-        match call().await {
-            Ok(bys) => {
-                if bys.is_none() {
-                    break; // 本地读取结束
-                }
-                if tx.send(bys.unwrap()).await.is_err() {
-                    break;
-                }
-            }
-            Err(e) => {
-                // 读取失败也要等待写端退出，防止重试时旧任务还在写同一个文件。
-                read_result = Err(e);
-                break;
-            }
-        }
-    }
-    // drop掉tx  保证future能够拿到None然后future.await保证能结束
-    drop(tx);
-    let write_result = future.await.unwrap_or_else(|_| Err("写入失败".into()));
-    read_result?;
-    let expected_size = write_result?;
-    // 关闭成功后核对实际文件长度，截断或缺块时返回失败。
-    let remote_size = sftp.metadata(path).await.map_err(|e| e.to_string())?.size;
-    if remote_size != Some(expected_size) {
-        return Err("远端文件大小与上传字节数不一致".into());
-    }
-    Ok(())
-}
-
-// 确保父目录存在
-async fn ensure_parent_dirs(sftp: &SftpSession, file_path: &str) -> Result<(), String> {
-    let ps = posix_parent_dirs(file_path).unwrap_or(vec![]);
-    if ps.is_empty() {
-        return Err("路径错误".into());
-    }
-    for p in ps {
-        if sftp.try_exists(&p).await.unwrap_or(false) {
-            continue;
-        }
-        if let Err(e) = sftp.create_dir(&p).await {
-            if !sftp.try_exists(&p).await.unwrap_or(false) {
-                return Err(format!("创建目录失败: {p}, {e}"));
-            }
-        }
-    }
-    Ok(())
+        .map_err(|e| e.to_string())?;
+    let sftp = russh_sftp::client::RawSftpSession::new(channel.into_stream());
+    write_stream(sftp, path, mode, call, process_call)
+        .await
+        .map_err(|e| format!("SFTP 写入失败: {e:#}"))
 }
 
 // 远程路径一律当 POSIX 字符串处理
@@ -922,7 +808,12 @@ fn posix_parent_dirs(file_path: &str) -> Option<Vec<String>> {
     let mut acc = String::new();
     for part in parent.split('/').filter(|s| !s.is_empty()) {
         acc = if acc.is_empty() {
-            format!("/{part}") // 第一段 -> "/a"
+            // 相对路径的父目录不能在根目录下创建。
+            if path.starts_with('/') {
+                format!("/{part}")
+            } else {
+                part.to_owned()
+            }
         } else {
             format!("{acc}/{part}") // -> "/a/b"
         };

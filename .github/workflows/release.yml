@@ -1,0 +1,106 @@
+name: Desktop release
+on:
+  push:
+    branches: [master]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    # 仅发布明确指定版本的提交，普通推送不会触发构建。
+    if: "startsWith(github.event.head_commit.message, 'release: ')"
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, windows-2022]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Verify version and install dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          version=$(node -p "require('./package.json').version")
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          test "$(git log -1 --format=%s)" = "release: $version"
+          test "$(node -p "require('./src-tauri/tauri.conf.json').version")" = "$version"
+          grep -Fx "version = \"$version\"" src-tauri/Cargo.toml
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+          npm install -g pnpm@11.24.0
+          pnpm install --frozen-lockfile
+          node --test tests/*.test.ts
+      - name: Build and verify Apple Silicon DMG
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = arm64
+          command -v create-dmg || brew install create-dmg
+          bash build-macos.sh
+          dmg="src-tauri/target/release/bundle/dmg/keray_shell_rust_${VERSION}_aarch64.dmg"
+          hdiutil verify "$dmg"
+          mount=$(mktemp -d)
+          hdiutil attach -readonly -nobrowse -mountpoint "$mount" "$dmg"
+          trap 'hdiutil detach "$mount"' EXIT
+          app="$mount/keray_shell_rust.app"
+          test "$(plutil -extract CFBundleShortVersionString raw "$app/Contents/Info.plist")" = "$VERSION"
+          lipo -verify_arch arm64 "$app/Contents/MacOS/keray_shell_rust"
+          test -s "$mount/安装说明.pdf"
+          mkdir installers
+          cp "$dmg" installers/
+      - name: Build and verify Windows x64 NSIS installer
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          pnpm tauri build --bundles nsis -- --locked
+          if ($LASTEXITCODE) { throw "Tauri build failed" }
+          $bundle = "src-tauri/target/release/bundle/nsis/keray_shell_rust_$($env:VERSION)_x64-setup.exe"
+          $app = Get-Item "src-tauri/target/release/keray_shell_rust.exe"
+          if ($app.VersionInfo.ProductVersion -notlike "$env:VERSION*") { throw "Unexpected app version" }
+          $list = 7z l $bundle
+          if ($LASTEXITCODE -or !($list -match 'Type = Nsis') -or !($list -match 'keray_shell_rust.exe')) { throw "Invalid installer" }
+          New-Item -Type Directory installers
+          Copy-Item $bundle installers/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: installer-${{ runner.os }}
+          path: installers/*
+          if-no-files-found: error
+          compression-level: 0
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: installer-*
+          path: installers
+          merge-multiple: true
+      - name: Publish both verified installers together
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          version=$(jq -r .version package.json)
+          dmg="keray_shell_rust_${version}_aarch64.dmg"
+          exe="keray_shell_rust_${version}_x64-setup.exe"
+          test -s "installers/$dmg" && test -s "installers/$exe"
+          test "$(head -1 CHANGELOG.md | cut -d' ' -f2)" = "v$version"
+          awk '/^## v/ && ++section > 1 {exit} NR > 1 {print}' CHANGELOG.md > notes.md
+          (cd installers && sha256sum "$dmg" "$exe" | tee SHA256SUMS.txt)
+          gh release create "$version" --draft --target "$GITHUB_SHA" --title "Keray Shell $version" --notes-file notes.md "installers/$dmg" "installers/$exe" installers/SHA256SUMS.txt
+          test "$(gh release view "$version" --json assets --jq '.assets | length')" = 3
+          gh release edit "$version" --draft=false --latest

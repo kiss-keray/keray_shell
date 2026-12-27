@@ -9,12 +9,17 @@ DMG_DIR="./src-tauri/target/release/bundle/dmg"
 APP_PATH="./src-tauri/target/release/bundle/macos/${APP_NAME}.app"
 DMG_PATH="${DMG_DIR}/${APP_NAME}_${VERSION}_aarch64.dmg"
 
-pnpm tauri build --bundles app
+pnpm tauri build --bundles app -- --locked
 
 mkdir -p "$DMG_DIR"
 rm -f "$DMG_PATH"
 
-create-dmg \
+# 无图形桌面的 CI 不运行 Finder 排版脚本。
+set --
+if [[ "${GITHUB_ACTIONS:-}" == "true" ]]; then
+  set -- --skip-jenkins
+fi
+create-dmg "$@" \
   --volname "keray_shell_rust" \
   --window-size 660 500 \
   --icon "keray_shell_rust.app" 180 170 \

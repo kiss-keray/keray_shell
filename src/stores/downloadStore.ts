@@ -1,7 +1,7 @@
 import { computed, ref } from "vue";
 import { acceptHMRUpdate, defineStore } from "pinia";
 import { mkdir, readDir, stat } from "@tauri-apps/plugin-fs";
-import { parentDirSlash, remoteJoin, remoteRemove } from "@/utils/fsUtil";
+import { parentDirSlash, remoteJoin } from "@/utils/fsUtil";
 import { treeForMap, uuid } from "@/utils";
 import { useConfigStore } from "./config";
 import { basename, dirname, join } from "@tauri-apps/api/path";
@@ -41,6 +41,7 @@ export type TransferItem = {
     remainingTime?: number; // 剩余时间(ms)
     status: TransferStatus; // 传输状态
     bps: Record<number, number>; // 网速缓存{时间点, 文件大小}
+    uploadId?: string; // 暂停后沿用同一个远端临时文件
     requestId?: string; // 请求 ID
     error?: string; // 错误信息
     errorCount?: number; // 错误计数
@@ -130,6 +131,7 @@ export const useDownloadStore = defineStore("sftp-download", () => {
         offset: number,
         total: number,
         bufSize: number,
+        uploadId: string,
         progress: (data: DownloadProgressPayload) => void,
     ): Promise<"Success" | "Paused" | "Cancelled"> {
         const stream = new Channel<DownloadProgressPayload>();
@@ -143,6 +145,7 @@ export const useDownloadStore = defineStore("sftp-download", () => {
             offset,
             total,
             bufSize,
+            uploadId,
         });
     }
 
@@ -553,24 +556,9 @@ export const useDownloadStore = defineStore("sftp-download", () => {
                 await statusMachine(detail, "success", "task");
                 return;
             }
-            if (startType === "new") {
-                const dir = parentDirSlash(remotePath);
-                await execRemote(serverId, `mkdir -p ${shellSingleQuote(dir)}`);
-                await remoteRemove(serverId, remotePath);
-            } else if (startType === "resume") {
-                const file = await oneFileRemoteItem(serverId, remotePath);
-                const loaded = file?.size ?? 0;
-                if (loaded === total) {
-                    await statusMachine(detail, "success", "task");
-                    return;
-                } else if (loaded > total) {
-                    await remoteRemove(serverId, remotePath);
-                    detail.loaded = 0;
-                } else {
-                    detail.loaded = loaded;
-                }
-            } else if (startType === "retry") {
-                await remoteRemove(serverId, remotePath);
+            // 原文件在提交前保持不变，不能删除它或按其大小推断续传进度。
+            if (startType !== "resume" || !detail.uploadId || !detail.loaded) {
+                detail.uploadId = crypto.randomUUID();
                 detail.loaded = 0;
             }
 
@@ -602,7 +590,7 @@ export const useDownloadStore = defineStore("sftp-download", () => {
             let changeCallSc = 0;
             await __transfer(
                 detail,
-                sftpUploadFile(requestId, serverId, remotePath, localPath, detail.loaded, total, bufSize, (data) => {
+                sftpUploadFile(requestId, serverId, remotePath, localPath, detail.loaded, total, bufSize, detail.uploadId, (data) => {
                     ensureProgressListener(detail, data);
                     const _changeCallSc = Math.floor(Date.now() / 1000);
                     if (_changeCallSc !== changeCallSc) {
@@ -799,16 +787,18 @@ export const useDownloadStore = defineStore("sftp-download", () => {
         if (!canTransit(FILE_STATUS_RULES, item.status, status, from)) return item.status;
         const prev = item.status;
         // 先通知后端停，再改本地状态；停的过程中任务可能已经自己结束
-        if (status === "paused" && item.requestId) {
+        if (status === "paused" && item.requestId && from !== "task") {
             item.loadingFlag = "stop";
             try {
                 await sftpTransferPause(item.requestId);
+                // 等写端关闭并回报最终进度后再允许续传，避免两个任务并写临时文件。
+                if (item.kind === "upload") return item.status;
             } finally {
                 item.loadingFlag = "none";
             }
             if (item.status !== prev) return item.status;
             if (!canTransit(FILE_STATUS_RULES, item.status, status, from)) return item.status;
-        } else if (status === "cancelled" && item.requestId) {
+        } else if (status === "cancelled" && item.requestId && from !== "task") {
             await sftpTransferCancel(item.requestId);
             if (item.status !== prev) return item.status;
             if (!canTransit(FILE_STATUS_RULES, item.status, status, from)) return item.status;

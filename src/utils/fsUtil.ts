@@ -149,21 +149,15 @@ export async function sftpReadFileStream(serverId: string, path: string, offset:
  * @param localPath - 本地文件路径
  */
 export async function writeLocalFileToRemote(serverId: string, remotePath: string, localPath: string, callback?: (process: number) => void) {
-    // 创建一个临时文件
-    const tempPath = `${remotePath}_bak`;
+    // 后端负责同目录临时文件和原子替换，避免固定备份名冲突和 shell 重定向截断。
+    const stream = new Channel<number>();
+    stream.onmessage = (process) => callback?.(process);
     try {
-        // 上传会生成一个新临时文件，先记录原文件权限，后面覆盖前还原到临时文件上。
-        const remoteItem = await oneFileRemoteItem(serverId, remotePath).catch(() => null);
-        const stream = new Channel<number>();
-        stream.onmessage = (process) => {
-            callback?.(process);
-        };
-        await invoke("sftp_upload_local_file", { serverId, remotePath: tempPath, localPath, stream });
-        // 将临时文件的内容写到源文件中
-        await execRemote(serverId, `cat ${tempPath} > ${remotePath}`);
-        // 删除临时文件
-        await remoteRemove(serverId, tempPath);
+        await invoke("sftp_upload_local_file", { serverId, remotePath, localPath, stream });
     } catch (error) {
+        // 编辑器和外部应用保存失败都要提示用户，并让调用方保留未保存状态。
+        const reason = error && typeof error === "object" && "msg" in error ? error.msg : String(error);
+        showToast(`保存远端文件失败: ${reason}`, "error");
         throw error;
     }
 }
