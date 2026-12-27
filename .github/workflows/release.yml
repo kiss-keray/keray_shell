@@ -51,16 +51,19 @@ jobs:
           trap 'hdiutil detach "$mount"' EXIT
           app="$mount/keray_shell_rust.app"
           test "$(plutil -extract CFBundleShortVersionString raw "$app/Contents/Info.plist")" = "$VERSION"
-          lipo -verify_arch arm64 "$app/Contents/MacOS/keray_shell_rust"
+          lipo "$app/Contents/MacOS/keray_shell_rust" -verify_arch arm64
           test -s "$mount/安装说明.pdf"
           mkdir installers
           cp "$dmg" installers/
-      - name: Build and verify Windows x64 NSIS installer
+      # 使用 Bash 保留传给 Cargo 的参数分隔符。
+      - name: Build Windows x64 NSIS installer
+        if: runner.os == 'Windows'
+        shell: bash
+        run: node node_modules/@tauri-apps/cli/tauri.js build --bundles nsis -- --locked
+      - name: Verify Windows x64 NSIS installer
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          pnpm tauri build --bundles nsis -- --locked
-          if ($LASTEXITCODE) { throw "Tauri build failed" }
           $bundle = "src-tauri/target/release/bundle/nsis/keray_shell_rust_$($env:VERSION)_x64-setup.exe"
           $app = Get-Item "src-tauri/target/release/keray_shell_rust.exe"
           if ($app.VersionInfo.ProductVersion -notlike "$env:VERSION*") { throw "Unexpected app version" }
@@ -101,6 +104,11 @@ jobs:
           test "$(head -1 CHANGELOG.md | cut -d' ' -f2)" = "v$version"
           awk '/^## v/ && ++section > 1 {exit} NR > 1 {print}' CHANGELOG.md > notes.md
           (cd installers && sha256sum "$dmg" "$exe" | tee SHA256SUMS.txt)
+          # GitHub 对已存在的标签会忽略 --target，先排除旧标签。
+          refs=$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/$version" --jq '.[].ref')
+          test -z "$refs"
           gh release create "$version" --draft --target "$GITHUB_SHA" --title "Keray Shell $version" --notes-file notes.md "installers/$dmg" "installers/$exe" installers/SHA256SUMS.txt
           test "$(gh release view "$version" --json assets --jq '.assets | length')" = 3
+          test "$(gh release view "$version" --json targetCommitish --jq .targetCommitish)" = "$GITHUB_SHA"
           gh release edit "$version" --draft=false --latest
+          test "$(gh api "repos/$GITHUB_REPOSITORY/commits/$version" --jq .sha)" = "$GITHUB_SHA"
